@@ -1,10 +1,20 @@
 import requests
 import time
+import sys
 import json
 import random
+from urllib.parse import urlparse
 from PIL import Image
 from io import BytesIO
 import base64
+
+# Windows consoles commonly default to GBK, which cannot encode the symbols
+# used in the status logs. Replace unsupported symbols rather than aborting.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(errors="replace")
+
 try:
     import ddddocr
     OCR_AVAILABLE = True
@@ -20,17 +30,31 @@ try:
     print("✓ captcha-recognizer 已加载，支持自动识别滑块缺口")
 except ImportError:
     CAPTCHA_RECOGNIZER_AVAILABLE = False
-    print("⚠ 未安装captcha-recognizer，将使用手动方式识别缺口")
+    print("[WARN] 未安装captcha-recognizer，将使用手动方式识别缺口")
     print("  安装命令: pip install captcha-recognizer")
 
 session = requests.Session()
 
+# Keep site and account details out of the tracked source file. Copy
+# config_local.py.example to config_local.py and edit the local copy.
+try:
+    import config_local
+except ImportError:
+    config_local = None
 
-USE_PROXY = False  # 设置为 True 启用代理
-PROXY_CONFIG = {
-    "http": "http://127.0.0.1:8083",
-    "https": "http://127.0.0.1:8083",
-}
+BASE_URL = getattr(config_local, "BASE_URL", "").strip().rstrip("/")
+USERNAME = getattr(config_local, "USERNAME", "").strip()
+PASSWORD = getattr(config_local, "PASSWORD", "")
+EDU_SIGN_CONFIG = getattr(config_local, "EDU_SIGN_CONFIG", None)
+USE_PROXY = getattr(config_local, "USE_PROXY", False)
+PROXY_CONFIG = getattr(
+    config_local,
+    "PROXY_CONFIG",
+    {
+        "http": "http://127.0.0.1:8083",
+        "https": "http://127.0.0.1:8083",
+    },
+)
 
 if USE_PROXY:
     session.proxies.update(PROXY_CONFIG)
@@ -42,23 +66,44 @@ if USE_PROXY:
     print(f"✓ HTTP代理已启用: {PROXY_CONFIG['http']}")
     print("  提示: 请确保代理工具正在运行")
 
-# 基础URL
-# BASE_URL = "https://swfucce.sccchina.net"
-BASE_URL = "https://修改为学生学习系统地址"
-
-# 用户配置 - 请修改为你的实际账号密码
-USERNAME = "xxxxxx"  # 学号
-PASSWORD = "xxxxxx"  # 密码
-
 # 全局变量存储动态参数（将从 /student/ 页面自动获取）
 edu_token = None
 edu_sign = None  # eduSign可能需要手动配置或从其他接口获取
 edu_cid = None
 user_account_id = None  # 从页面自动获取
 
-# 如果知道eduSign的值，可以在这里配置（从浏览器F12抓包获取）
-# 例如: EDU_SIGN_CONFIG = "b9f1ee591cf8610654aa076cb30c8173"
-EDU_SIGN_CONFIG = None  # 设置为None则不添加eduSign字段
+def validate_config():
+    """Validate local settings without making any network requests."""
+    errors = []
+    parsed_url = urlparse(BASE_URL)
+
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        errors.append("BASE_URL 必须是完整的 http(s) 登录站点地址")
+    if not USERNAME:
+        errors.append("USERNAME 尚未配置")
+    if not PASSWORD:
+        errors.append("PASSWORD 尚未配置")
+
+    return errors
+
+
+def check_setup():
+    """Print a local-only setup report."""
+    print("Python:", sys.version.split()[0])
+    print("ddddocr:", "OK" if OCR_AVAILABLE else "缺失")
+    print("captcha-recognizer:", "OK" if CAPTCHA_RECOGNIZER_AVAILABLE else "缺失")
+
+    errors = validate_config()
+    if errors:
+        print("配置状态: 未完成")
+        for error in errors:
+            print(f"  - {error}")
+        return False
+
+    print("配置状态: OK")
+    print("站点:", BASE_URL)
+    print("账号:", USERNAME)
+    return True
 
 
 def create_base_headers(content_type=None, extra_headers=None):
@@ -488,7 +533,6 @@ def login():
     }
     
     print(f"用户名(编码后): {encoded_username}")
-    print(f"密码(编码后): {encoded_password}")
     print(f"验证码: {verify_code}")
     
     # 第四步：发送登录请求
@@ -498,7 +542,6 @@ def login():
     login_headers = create_base_headers(
         content_type="application/x-www-form-urlencoded; charset=UTF-8",
         extra_headers={
-            "Host": "swfucce.sccchina.net",
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "eduRefUrl": f"{BASE_URL}/",
         }
@@ -700,7 +743,6 @@ def get_course_list():
     headers = create_api_headers(
         content_type="application/json",
         extra_headers={
-            "Host": "swfucce.sccchina.net",
             "metadataCode": "Student_StudentHome",
             "eduRefUrl": f"{BASE_URL}/student/",
         }
@@ -769,7 +811,6 @@ def send_study_duration_request(config):
     headers = create_api_headers(
         content_type="application/json",
         extra_headers={
-            "Host": "swfucce.sccchina.net",
             "Accept": "application/json",
             "eduRefUrl": config["edurefurl"],
         }
@@ -836,6 +877,14 @@ def build_study_config_from_course(course):
 
 def main():
     """主函数"""
+    config_errors = validate_config()
+    if config_errors:
+        print("本地配置未完成，未发送任何网络请求：")
+        for error in config_errors:
+            print(f"  - {error}")
+        print("请编辑 config_local.py，然后运行: python main.py --check")
+        return
+
     print("\n" + "#"*60)
     print("# 自动化学习系统")
     print("#"*60 + "\n")
@@ -890,6 +939,8 @@ def main():
 
 if __name__ == "__main__":
     try:
+        if "--check" in sys.argv:
+            raise SystemExit(0 if check_setup() else 1)
         main()
     except KeyboardInterrupt:
         print("\n\n程序被用户中断")

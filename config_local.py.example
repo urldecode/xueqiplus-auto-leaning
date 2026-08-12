@@ -1,0 +1,17 @@
+"""Local configuration template.
+
+Copy this file to config_local.py. The local file is ignored by Git.
+"""
+
+BASE_URL = "https://your-school.example.com"
+USERNAME = "your-student-id"
+PASSWORD = "your-password"
+
+# Leave this as None unless the site owner supplied a value.
+EDU_SIGN_CONFIG = None
+
+USE_PROXY = False
+PROXY_CONFIG = {
+    "http": "http://127.0.0.1:8083",
+    "https": "http://127.0.0.1:8083",
+}
