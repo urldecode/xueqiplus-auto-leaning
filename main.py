@@ -1,10 +1,21 @@
 import requests
+import argparse
 import time
+import sys
 import json
 import random
+from urllib.parse import urlparse
 from PIL import Image
 from io import BytesIO
 import base64
+
+# Windows consoles commonly default to GBK, which cannot encode the symbols
+# used in the status logs. Replace unsupported symbols rather than aborting.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(errors="replace")
+
 try:
     import ddddocr
     OCR_AVAILABLE = True
@@ -20,17 +31,31 @@ try:
     print("✓ captcha-recognizer 已加载，支持自动识别滑块缺口")
 except ImportError:
     CAPTCHA_RECOGNIZER_AVAILABLE = False
-    print("⚠ 未安装captcha-recognizer，将使用手动方式识别缺口")
+    print("[WARN] 未安装captcha-recognizer，将使用手动方式识别缺口")
     print("  安装命令: pip install captcha-recognizer")
 
 session = requests.Session()
 
+# Keep site and account details out of the tracked source file. Copy
+# config_local.py.example to config_local.py and edit the local copy.
+try:
+    import config_local
+except ImportError:
+    config_local = None
 
-USE_PROXY = False  # 设置为 True 启用代理
-PROXY_CONFIG = {
-    "http": "http://127.0.0.1:8083",
-    "https": "http://127.0.0.1:8083",
-}
+BASE_URL = getattr(config_local, "BASE_URL", "").strip().rstrip("/")
+USERNAME = getattr(config_local, "USERNAME", "").strip()
+PASSWORD = getattr(config_local, "PASSWORD", "")
+EDU_SIGN_CONFIG = getattr(config_local, "EDU_SIGN_CONFIG", None)
+USE_PROXY = getattr(config_local, "USE_PROXY", False)
+PROXY_CONFIG = getattr(
+    config_local,
+    "PROXY_CONFIG",
+    {
+        "http": "http://127.0.0.1:8083",
+        "https": "http://127.0.0.1:8083",
+    },
+)
 
 if USE_PROXY:
     session.proxies.update(PROXY_CONFIG)
@@ -42,23 +67,156 @@ if USE_PROXY:
     print(f"✓ HTTP代理已启用: {PROXY_CONFIG['http']}")
     print("  提示: 请确保代理工具正在运行")
 
-# 基础URL
-# BASE_URL = "https://swfucce.sccchina.net"
-BASE_URL = "https://修改为学生学习系统地址"
-
-# 用户配置 - 请修改为你的实际账号密码
-USERNAME = "xxxxxx"  # 学号
-PASSWORD = "xxxxxx"  # 密码
-
 # 全局变量存储动态参数（将从 /student/ 页面自动获取）
 edu_token = None
 edu_sign = None  # eduSign可能需要手动配置或从其他接口获取
 edu_cid = None
 user_account_id = None  # 从页面自动获取
 
-# 如果知道eduSign的值，可以在这里配置（从浏览器F12抓包获取）
-# 例如: EDU_SIGN_CONFIG = "b9f1ee591cf8610654aa076cb30c8173"
-EDU_SIGN_CONFIG = None  # 设置为None则不添加eduSign字段
+
+def mask_secret(value, visible=4):
+    """Mask credentials and identifiers before writing them to console logs."""
+    if value is None:
+        return "<none>"
+    value = str(value)
+    if not value:
+        return "<empty>"
+    if len(value) <= visible * 2:
+        return "*" * len(value)
+    return f"{value[:visible]}...{value[-visible:]}"
+
+
+def validate_config():
+    """Validate local settings without making any network requests."""
+    errors = []
+    parsed_url = urlparse(BASE_URL)
+
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        errors.append("BASE_URL 必须是完整的 http(s) 登录站点地址")
+    if not USERNAME:
+        errors.append("USERNAME 尚未配置")
+    if not PASSWORD:
+        errors.append("PASSWORD 尚未配置")
+
+    return errors
+
+
+def check_setup():
+    """Print a local-only setup report."""
+    print("Python:", sys.version.split()[0])
+    print("ddddocr:", "OK" if OCR_AVAILABLE else "缺失")
+    print("captcha-recognizer:", "OK" if CAPTCHA_RECOGNIZER_AVAILABLE else "缺失")
+
+    errors = validate_config()
+    if errors:
+        print("配置状态: 未完成")
+        for error in errors:
+            print(f"  - {error}")
+        return False
+
+    print("配置状态: OK")
+    print("站点:", BASE_URL)
+    print("账号:", USERNAME)
+    return True
+
+
+def parse_args():
+    """Parse command line options for local debugging."""
+    parser = argparse.ArgumentParser(description="自动化学习系统调试脚本")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="仅检查本地依赖和配置，不发送网络请求",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="登录并获取课程后，只打印即将发送的学习请求，不执行写入",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="只执行一轮课程处理，不进入无限循环",
+    )
+    parser.add_argument(
+        "--course-index",
+        type=int,
+        help="按 1 开始的课程序号选择单门课程，例如 --course-index 5",
+    )
+    parser.add_argument(
+        "--course-name",
+        help="按课程名关键字选择单门课程，例如 --course-name 高级语言程序设计",
+    )
+    parser.add_argument(
+        "--max-courses",
+        type=int,
+        default=4,
+        help="未指定单门课程时，本轮最多处理多少门课程，默认 4",
+    )
+    parser.add_argument(
+        "--loop-wait",
+        type=int,
+        default=30,
+        help="每轮完成后的等待秒数，默认 30",
+    )
+    parser.add_argument(
+        "--course-delay",
+        type=int,
+        default=2,
+        help="两门课程之间的等待秒数，默认 2",
+    )
+    return parser.parse_args()
+
+
+def select_courses(courses, args):
+    """Select courses for the current run."""
+    if args.course_index is not None:
+        if args.course_index < 1 or args.course_index > len(courses):
+            print(f"错误: 课程序号超出范围，可选范围为 1 到 {len(courses)}")
+            return []
+        return [courses[args.course_index - 1]]
+
+    if args.course_name:
+        keyword = args.course_name.strip().lower()
+        matches = [
+            course
+            for course in courses
+            if keyword in course.get("versionName", "").lower()
+        ]
+        if not matches:
+            print(f"错误: 未找到名称包含“{args.course_name}”的课程")
+            return []
+        if len(matches) > 1:
+            print(f"错误: 关键字“{args.course_name}”匹配到多门课程，请改用 --course-index 精确选择")
+            for course in matches:
+                print(f"  - {course.get('versionName', 'Unknown')}")
+            return []
+        return matches
+
+    max_courses = args.max_courses
+    if max_courses <= 0:
+        print("错误: --max-courses 必须大于 0")
+        return []
+    return courses[:max_courses]
+
+
+def print_selected_courses(courses):
+    """Print a compact summary of the current selection."""
+    print(f"\n本次准备处理 {len(courses)} 门课程:")
+    for index, course in enumerate(courses, 1):
+        print(f"  {index}. {course.get('versionName', 'Unknown')}")
+
+
+def print_dry_run_request(course_name, config):
+    """Print the request that would be sent in dry-run mode."""
+    print(f"    [dry-run] 已拦截写入请求: {course_name}")
+    print(f"    [dry-run] eduRefUrl: {BASE_URL}/student/videolearning.html")
+    safe_data = dict(config["data"])
+    for key in ("courseVersionId", "token"):
+        if key in safe_data:
+            safe_data[key] = mask_secret(safe_data[key])
+    print(f"    [dry-run] payload keys: {sorted(safe_data)}")
+    print(f"    [dry-run] studyDuration: {safe_data.get('studyDuration')}")
 
 
 def create_base_headers(content_type=None, extra_headers=None):
@@ -488,7 +646,6 @@ def login():
     }
     
     print(f"用户名(编码后): {encoded_username}")
-    print(f"密码(编码后): {encoded_password}")
     print(f"验证码: {verify_code}")
     
     # 第四步：发送登录请求
@@ -498,7 +655,6 @@ def login():
     login_headers = create_base_headers(
         content_type="application/x-www-form-urlencoded; charset=UTF-8",
         extra_headers={
-            "Host": "swfucce.sccchina.net",
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "eduRefUrl": f"{BASE_URL}/",
         }
@@ -519,12 +675,12 @@ def login():
             # 提取重要信息
             if "data" in result and "eduCId" in result["data"]:
                 edu_cid = result["data"]["eduCId"]
-                print(f"eduCId: {edu_cid}")
+                print(f"eduCId: {mask_secret(edu_cid)}")
             
             # 打印Cookie信息
             print("\n当前Cookie:")
             for cookie in session.cookies:
-                print(f"  {cookie.name}: {cookie.value}")
+                print(f"  {cookie.name}: {mask_secret(cookie.value)}")
             
             # 获取后续请求需要的token和sign
             update_dynamic_params()
@@ -582,7 +738,7 @@ def update_dynamic_params():
                 break
         
         if edu_token:
-            print(f"✓ eduToken: {edu_token}")
+            print(f"✓ eduToken: {mask_secret(edu_token)}")
         else:
             print("✗ 未找到 eduToken")
             print("提示: 请检查 student_page_debug.html 文件确认页面结构")
@@ -700,7 +856,6 @@ def get_course_list():
     headers = create_api_headers(
         content_type="application/json",
         extra_headers={
-            "Host": "swfucce.sccchina.net",
             "metadataCode": "Student_StudentHome",
             "eduRefUrl": f"{BASE_URL}/student/",
         }
@@ -769,7 +924,6 @@ def send_study_duration_request(config):
     headers = create_api_headers(
         content_type="application/json",
         extra_headers={
-            "Host": "swfucce.sccchina.net",
             "Accept": "application/json",
             "eduRefUrl": config["edurefurl"],
         }
@@ -834,8 +988,16 @@ def build_study_config_from_course(course):
     return config
 
 
-def main():
+def main(args):
     """主函数"""
+    config_errors = validate_config()
+    if config_errors:
+        print("本地配置未完成，未发送任何网络请求：")
+        for error in config_errors:
+            print(f"  - {error}")
+        print("请编辑 config_local.py，然后运行: python main.py --check")
+        return
+
     print("\n" + "#"*60)
     print("# 自动化学习系统")
     print("#"*60 + "\n")
@@ -853,15 +1015,19 @@ def main():
     if not courses:
         print("\n未获取到课程列表，程序退出")
         return
-    
+
+    study_courses = select_courses(courses, args)
+    if not study_courses:
+        print("\n未选中任何课程，程序退出")
+        return
+
+    print_selected_courses(study_courses)
+
     # 第三步：构建学习配置并发送请求
     print("\n" + "="*50)
     print("开始模拟学习...")
     print("="*50)
-    
-    # 使用前4门课程作为示例
-    study_courses = courses[:4]
-    
+
     while True:
         for course in study_courses:
             course_name = course.get('versionName', 'Unknown')
@@ -870,27 +1036,37 @@ def main():
             config = build_study_config_from_course(course)
             
             if config:
-                try:
-                    response = send_study_duration_request(config)
-                    print(f"    状态码: {response.status_code}")
-                    print(f"    响应: {response.text}")
-                except Exception as e:
-                    print(f"    请求失败: {e}")
+                if args.dry_run:
+                    print_dry_run_request(course_name, config)
+                else:
+                    try:
+                        response = send_study_duration_request(config)
+                        print(f"    状态码: {response.status_code}")
+                        print(f"    响应: {response.text}")
+                    except Exception as e:
+                        print(f"    请求失败: {e}")
             else:
                 print(f"    跳过: 无法构建配置")
             
             # 短暂延迟
-            time.sleep(2)
-        
+            time.sleep(args.course_delay)
+
+        if args.once:
+            print("\n本轮已按 --once 结束")
+            return
+
         print("\n" + "-"*50)
-        print(f"本轮完成，等待30秒后继续...")
+        print(f"本轮完成，等待{args.loop_wait}秒后继续...")
         print("-"*50)
-        time.sleep(30)
+        time.sleep(args.loop_wait)
 
 
 if __name__ == "__main__":
     try:
-        main()
+        args = parse_args()
+        if args.check:
+            raise SystemExit(0 if check_setup() else 1)
+        main(args)
     except KeyboardInterrupt:
         print("\n\n程序被用户中断")
     except Exception as e:
