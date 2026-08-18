@@ -1,4 +1,5 @@
 import requests
+import argparse
 import time
 import sys
 import json
@@ -104,6 +105,100 @@ def check_setup():
     print("站点:", BASE_URL)
     print("账号:", USERNAME)
     return True
+
+
+def parse_args():
+    """Parse command line options for local debugging."""
+    parser = argparse.ArgumentParser(description="自动化学习系统调试脚本")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="仅检查本地依赖和配置，不发送网络请求",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="登录并获取课程后，只打印即将发送的学习请求，不执行写入",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="只执行一轮课程处理，不进入无限循环",
+    )
+    parser.add_argument(
+        "--course-index",
+        type=int,
+        help="按 1 开始的课程序号选择单门课程，例如 --course-index 5",
+    )
+    parser.add_argument(
+        "--course-name",
+        help="按课程名关键字选择单门课程，例如 --course-name 高级语言程序设计",
+    )
+    parser.add_argument(
+        "--max-courses",
+        type=int,
+        default=4,
+        help="未指定单门课程时，本轮最多处理多少门课程，默认 4",
+    )
+    parser.add_argument(
+        "--loop-wait",
+        type=int,
+        default=30,
+        help="每轮完成后的等待秒数，默认 30",
+    )
+    parser.add_argument(
+        "--course-delay",
+        type=int,
+        default=2,
+        help="两门课程之间的等待秒数，默认 2",
+    )
+    return parser.parse_args()
+
+
+def select_courses(courses, args):
+    """Select courses for the current run."""
+    if args.course_index is not None:
+        if args.course_index < 1 or args.course_index > len(courses):
+            print(f"错误: 课程序号超出范围，可选范围为 1 到 {len(courses)}")
+            return []
+        return [courses[args.course_index - 1]]
+
+    if args.course_name:
+        keyword = args.course_name.strip().lower()
+        matches = [
+            course
+            for course in courses
+            if keyword in course.get("versionName", "").lower()
+        ]
+        if not matches:
+            print(f"错误: 未找到名称包含“{args.course_name}”的课程")
+            return []
+        if len(matches) > 1:
+            print(f"错误: 关键字“{args.course_name}”匹配到多门课程，请改用 --course-index 精确选择")
+            for course in matches:
+                print(f"  - {course.get('versionName', 'Unknown')}")
+            return []
+        return matches
+
+    max_courses = args.max_courses
+    if max_courses <= 0:
+        print("错误: --max-courses 必须大于 0")
+        return []
+    return courses[:max_courses]
+
+
+def print_selected_courses(courses):
+    """Print a compact summary of the current selection."""
+    print(f"\n本次准备处理 {len(courses)} 门课程:")
+    for index, course in enumerate(courses, 1):
+        print(f"  {index}. {course.get('versionName', 'Unknown')}")
+
+
+def print_dry_run_request(course_name, config):
+    """Print the request that would be sent in dry-run mode."""
+    print(f"    [dry-run] 已拦截写入请求: {course_name}")
+    print(f"    [dry-run] eduRefUrl: {config['edurefurl']}")
+    print(f"    [dry-run] payload: {json.dumps({'data': config['data']}, ensure_ascii=False)}")
 
 
 def create_base_headers(content_type=None, extra_headers=None):
@@ -875,7 +970,7 @@ def build_study_config_from_course(course):
     return config
 
 
-def main():
+def main(args):
     """主函数"""
     config_errors = validate_config()
     if config_errors:
@@ -902,15 +997,19 @@ def main():
     if not courses:
         print("\n未获取到课程列表，程序退出")
         return
-    
+
+    study_courses = select_courses(courses, args)
+    if not study_courses:
+        print("\n未选中任何课程，程序退出")
+        return
+
+    print_selected_courses(study_courses)
+
     # 第三步：构建学习配置并发送请求
     print("\n" + "="*50)
     print("开始模拟学习...")
     print("="*50)
-    
-    # 使用前4门课程作为示例
-    study_courses = courses[:4]
-    
+
     while True:
         for course in study_courses:
             course_name = course.get('versionName', 'Unknown')
@@ -919,29 +1018,37 @@ def main():
             config = build_study_config_from_course(course)
             
             if config:
-                try:
-                    response = send_study_duration_request(config)
-                    print(f"    状态码: {response.status_code}")
-                    print(f"    响应: {response.text}")
-                except Exception as e:
-                    print(f"    请求失败: {e}")
+                if args.dry_run:
+                    print_dry_run_request(course_name, config)
+                else:
+                    try:
+                        response = send_study_duration_request(config)
+                        print(f"    状态码: {response.status_code}")
+                        print(f"    响应: {response.text}")
+                    except Exception as e:
+                        print(f"    请求失败: {e}")
             else:
                 print(f"    跳过: 无法构建配置")
             
             # 短暂延迟
-            time.sleep(2)
-        
+            time.sleep(args.course_delay)
+
+        if args.once:
+            print("\n本轮已按 --once 结束")
+            return
+
         print("\n" + "-"*50)
-        print(f"本轮完成，等待30秒后继续...")
+        print(f"本轮完成，等待{args.loop_wait}秒后继续...")
         print("-"*50)
-        time.sleep(30)
+        time.sleep(args.loop_wait)
 
 
 if __name__ == "__main__":
     try:
-        if "--check" in sys.argv:
+        args = parse_args()
+        if args.check:
             raise SystemExit(0 if check_setup() else 1)
-        main()
+        main(args)
     except KeyboardInterrupt:
         print("\n\n程序被用户中断")
     except Exception as e:

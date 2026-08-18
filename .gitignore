@@ -41,6 +41,8 @@ Thumbs.db
 # Project specific
 # 运行时生成的文件
 verify_code.png
+slider_captcha_bg.png
+slider_captcha_scaled.png
 student_page_debug.html
 *.log
 
