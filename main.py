@@ -73,6 +73,19 @@ edu_sign = None  # eduSign可能需要手动配置或从其他接口获取
 edu_cid = None
 user_account_id = None  # 从页面自动获取
 
+
+def mask_secret(value, visible=4):
+    """Mask credentials and identifiers before writing them to console logs."""
+    if value is None:
+        return "<none>"
+    value = str(value)
+    if not value:
+        return "<empty>"
+    if len(value) <= visible * 2:
+        return "*" * len(value)
+    return f"{value[:visible]}...{value[-visible:]}"
+
+
 def validate_config():
     """Validate local settings without making any network requests."""
     errors = []
@@ -197,8 +210,13 @@ def print_selected_courses(courses):
 def print_dry_run_request(course_name, config):
     """Print the request that would be sent in dry-run mode."""
     print(f"    [dry-run] 已拦截写入请求: {course_name}")
-    print(f"    [dry-run] eduRefUrl: {config['edurefurl']}")
-    print(f"    [dry-run] payload: {json.dumps({'data': config['data']}, ensure_ascii=False)}")
+    print(f"    [dry-run] eduRefUrl: {BASE_URL}/student/videolearning.html")
+    safe_data = dict(config["data"])
+    for key in ("courseVersionId", "token"):
+        if key in safe_data:
+            safe_data[key] = mask_secret(safe_data[key])
+    print(f"    [dry-run] payload keys: {sorted(safe_data)}")
+    print(f"    [dry-run] studyDuration: {safe_data.get('studyDuration')}")
 
 
 def create_base_headers(content_type=None, extra_headers=None):
@@ -657,12 +675,12 @@ def login():
             # 提取重要信息
             if "data" in result and "eduCId" in result["data"]:
                 edu_cid = result["data"]["eduCId"]
-                print(f"eduCId: {edu_cid}")
+                print(f"eduCId: {mask_secret(edu_cid)}")
             
             # 打印Cookie信息
             print("\n当前Cookie:")
             for cookie in session.cookies:
-                print(f"  {cookie.name}: {cookie.value}")
+                print(f"  {cookie.name}: {mask_secret(cookie.value)}")
             
             # 获取后续请求需要的token和sign
             update_dynamic_params()
@@ -720,7 +738,7 @@ def update_dynamic_params():
                 break
         
         if edu_token:
-            print(f"✓ eduToken: {edu_token}")
+            print(f"✓ eduToken: {mask_secret(edu_token)}")
         else:
             print("✗ 未找到 eduToken")
             print("提示: 请检查 student_page_debug.html 文件确认页面结构")
